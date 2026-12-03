@@ -139,6 +139,7 @@ class AbstractPlatform {
             easing_function: 'ease-out-cubic',
             current_workspace_only: '1',
             switch_per_monitor: false,
+            isolate_current_monitor: false,
             skip_minimized_windows: false,
             preview_to_monitor_ratio: 0.5,
             coverflow_preview_scaling_factor: 0.75,
@@ -212,6 +213,7 @@ export class PlatformGnomeShell extends AbstractPlatform {
         this._backgroundColor = null;
         this._settings_changed_callbacks = null;
         this._themeContext = null;
+        this._isolatedMonitor = null;
         this._logger = logger;
     }
 
@@ -336,7 +338,6 @@ export class PlatformGnomeShell extends AbstractPlatform {
         }
     }
 
-
     _loadSettings() {
         try {
             let settings = this._extensionSettings;
@@ -362,6 +363,7 @@ export class PlatformGnomeShell extends AbstractPlatform {
                     ? TimelineSwitcher : CoverflowSwitcher,
                 current_workspace_only: settings.get_string("current-workspace-only"),
                 switch_per_monitor: settings.get_boolean("switch-per-monitor"),
+                isolate_current_monitor: settings.get_boolean("isolate-current-monitor"),
                 skip_minimized_windows: settings.get_boolean("skip-minimized-windows"),
                 preview_to_monitor_ratio: clamp(settings.get_double("preview-to-monitor-ratio"), 0, 1),
                 coverflow_preview_scaling_factor: clamp(settings.get_double("coverflow-preview-scaling-factor"), 0, 1),
@@ -527,21 +529,32 @@ export class PlatformGnomeShell extends AbstractPlatform {
         actor.remove_all_transitions();
     }
 
-    initBackground() {
+    initBackground(monitor=null) {
         this._backgroundGroup = new Meta.BackgroundGroup();
         this._backgroundGroup.set_name("coverflow-alt-tab-background-group");
         Main.uiGroup.add_child(this._backgroundGroup);
         Main.uiGroup.set_child_above_sibling(this._backgroundGroup, global.window_group);
+
+        if (monitor !== null) {
+            this._isolatedMonitor = monitor;
+            // BackgroundManager positions its actor in stage coordinates, so
+            // clip the full-stage group instead of moving the background.
+            this._backgroundGroup.set_clip(
+                monitor.x, monitor.y, monitor.width, monitor.height);
+        }
 
         this._backgroundShade = new Clutter.Actor({
             opacity: 0,
             reactive: false
         });
 
-        let constraint = Clutter.BindConstraint.new(this._backgroundGroup,
-            Clutter.BindCoordinate.ALL, 0);
-        this._backgroundShade.add_constraint(constraint);
-
+        if (monitor === null) {
+            let constraint = Clutter.BindConstraint.new(this._backgroundGroup, Clutter.BindCoordinate.ALL, 0);
+            this._backgroundShade.add_constraint(constraint);
+        } else {
+            this._backgroundShade.set_position(monitor.x, monitor.y);
+            this._backgroundShade.set_size(monitor.width, monitor.height);
+        }
         let shade = new MyRadialShaderEffect({name: 'shade'});
         shade.brightness = 1;
         shade.sharpness = this._settings.dim_factor;
@@ -552,34 +565,41 @@ export class PlatformGnomeShell extends AbstractPlatform {
         this._backgroundGroup.set_child_above_sibling(this._backgroundShade, null);
         this._backgroundGroup.opacity = 0;
         this._backgroundGroup.hide();
-        for (let i = 0; i < Main.layoutManager.monitors.length; i++) {
+        // A null monitor preserves the original all-monitor background.
+        let monitors = monitor !== null
+            ? [monitor]
+            : Main.layoutManager.monitors;
+        for (let currentMonitor of monitors) {
             new Background.BackgroundManager({
                 container: this._backgroundGroup,
-                monitorIndex: i,
+                monitorIndex: currentMonitor.index,
                 vignette: false,
             });
         }
     }
+    
+    removeBackground() {
+        // Always restore Dash to Dock here. dimBackground() may have disabled
+        // intellihide / set _ignoreHover and animated the dock out; if the
+        // switcher is destroyed without lightenBackground() finishing (crash,
+        // early destroy, Esc before animations complete), the dock otherwise
+        // stays invisible for the rest of the session.
+        this._setDashToDockVisibility(SwitcherVisibility.HIDING);
+        this._setDashToDockVisibility(SwitcherVisibility.HIDDEN);
 
-    hidePanels() {
-        let panels = this.getPanels();
-        for (let panel of panels) {
-            try {
-                let panelActor = (panel instanceof Clutter.Actor) ? panel : panel.actor;
-                panelActor.set_reactive(false);
-                this.tween(panelActor, {
-                    opacity: 0,
-                    time: this._settings.animation_time,
-                    transition: 'easeInOutQuint'
-                });
-            } catch (e) {
-                this._logger.error(e);
-                // ignore fake panels
-            }
-        }
+        // Same for panels: snap them back onscreen if hidePanels() left them
+        // translated off the stage without a completed showPanels() animation.
+        if (this._settings.hide_panel)
+            this.showPanels(0);
+
+        this._isolatedMonitor = null;
+        if (this._backgroundGroup)
+            this._backgroundGroup.destroy();
+        this._backgroundGroup = null;
+        this._backgroundShade = null;
     }
 
-     dimBackground() {
+    dimBackground() {
         this._setDashToDockVisibility(SwitcherVisibility.SHOWING);
         if (this._settings.hide_panel) {
             this.hidePanels();
@@ -607,28 +627,6 @@ export class PlatformGnomeShell extends AbstractPlatform {
         });
     }
 
-    showPanels(time) {
-        // panels
-        let panels = this.getPanels();
-        for (let panel of panels){
-            try {
-                let panelActor = (panel instanceof Clutter.Actor) ? panel : panel.actor;
-                panelActor.set_reactive(true);
-                if (this._settings.hide_panel) {
-                    this.removeTweens(panelActor);
-                    this.tween(panelActor, {
-                        opacity: 255,
-                        time: time,
-                        transition: 'easeInOutQuint'
-                    });
-                }
-            } catch (e) {
-                //ignore fake panels
-                this._logger.error(e);
-            }
-        }
-    }
-
     lightenBackground() {
         this._setDashToDockVisibility(SwitcherVisibility.HIDING);
         if (this._settings.hide_panel) {
@@ -649,28 +647,24 @@ export class PlatformGnomeShell extends AbstractPlatform {
 
     }
 
-    removeBackground() {
-        this._backgroundGroup.destroy();
-    }
-
     /**
      * Hide/show Dash to Dock via its exported dockManager (private _hide/_show).
      * Falls back quietly if Dash to Dock / Ubuntu Dock is not enabled.
      */
     async _setDashToDockVisibility(visibility) {
-        try {
-            for (const uuid of DASH_TO_DOCK_UUIDS) {
-                const extension = Main.extensionManager.lookup(uuid);
-                if (!extension)
-                    continue;
+        for (const uuid of DASH_TO_DOCK_UUIDS) {
+            const extension = Main.extensionManager.lookup(uuid);
+            if (!extension)
+                continue;
 
-                // DtD exports `dockManager` specifically for other extensions.
-                // eslint-disable-next-line no-await-in-loop
-                const {dockManager} = await import(`${extension.dir.get_uri()}/extension.js`);
-                if (!dockManager)
-                    continue;
+            // DtD exports `dockManager` specifically for other extensions.
+            // eslint-disable-next-line no-await-in-loop
+            const {dockManager} = await import(`${extension.dir.get_uri()}/extension.js`);
+            if (!dockManager)
+                continue;
 
-                for (const dock of dockManager._allDocks) {
+            for (const dock of dockManager._allDocks) {
+                if (this._isolatedMonitor === null || dock.monitorIndex === this._isolatedMonitor.index) {
                     if (visibility === SwitcherVisibility.SHOWING) {
                         dock._ignoreHover = true;
                         dock._intellihide.disable();
@@ -682,16 +676,12 @@ export class PlatformGnomeShell extends AbstractPlatform {
                         }
                     } else if (visibility === SwitcherVisibility.HIDING) {
                         dock._intellihide.enable();
-                        dock._updateDashVisibility();
+                        dock.updateDashVisibility();
                     } else if (visibility === SwitcherVisibility.HIDDEN) {
-                        dock._updateDashVisibility();
+                        dock.updateDashVisibility();
                     }
                 }
-
-                return;
             }
-        } catch (e) {
-            this._logger.error(e);
         }
     }
 
@@ -699,13 +689,52 @@ export class PlatformGnomeShell extends AbstractPlatform {
         let panels = [];
         for (let child of Main.layoutManager.uiGroup.get_children()) {
             if (child.get_name() === "panelBox") {
-                panels.push(child);
+                if (this._isolatedMonitor === null || Main.layoutManager.findMonitorForActor(child).index === this._isolatedMonitor.index) {
+                    panels.push(child);
+                }
             }
         }
-
-        // gnome-shell dash
-        if (Main.overview._dash)
-            panels.push(Main.overview._dash);
         return panels;
     }
+
+    hidePanels() {
+        let panels = this.getPanels();
+        for (let panel of panels) {
+            try {
+                let panelActor = (panel instanceof Clutter.Actor) ? panel : panel.actor;
+                panelActor.set_reactive(false);
+                this.tween(panelActor, {
+                    opacity: 0,
+                    time: this._settings.animation_time,
+                    transition: 'easeOutQuad'
+                });
+            } catch (e) {
+                this._logger.error(e);
+                // ignore fake panels
+            }
+        }
+    }
+
+    showPanels(time) {
+        // panels
+        let panels = this.getPanels();
+        for (let panel of panels){
+            try {
+                let panelActor = (panel instanceof Clutter.Actor) ? panel : panel.actor;
+                panelActor.set_reactive(true);
+                if (this._settings.hide_panel) {
+                    this.removeTweens(panelActor);
+                    this.tween(panelActor, {
+                        opacity: 255,
+                        time: time,
+                        transition: 'easeOutQuad'
+                    });
+                }
+            } catch (e) {
+                //ignore fake panels
+                this._logger.error(e);
+            }
+        }
+    }
+
 }

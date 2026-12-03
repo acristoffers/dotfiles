@@ -63,6 +63,9 @@ export class Switcher {
         this._windowManager = global.window_manager;
         this._previews = [];
         this._allPreviews = [];
+        // Track only actors hidden by this switcher so teardown does not show
+        // actors hidden by another Shell component or extension.
+        this._hiddenWindowActors = [];
         this._numPreviewsComplete = 0;
         this._isAppSwitcher = isAppSwitcher;
         this._appWindowsMap = new Map();
@@ -101,7 +104,13 @@ export class Switcher {
         this._dcid = this._windowManager.connect('destroy', this._windowDestroyed.bind(this));
         this._mcid = this._windowManager.connect('map', this._activateSelected.bind(this));
         manager.platform.switcher = this;
-        if (this._parent === null) manager.platform.initBackground();
+        if (this._parent === null) {
+            // Passing null retains the legacy full-stage background. Isolation
+            // instead clips it to the monitor captured when switching began.
+            let backgroundMonitor = this._settings.switch_per_monitor
+                && this._settings.isolate_current_monitor ? monitor : null;
+            manager.platform.initBackground(backgroundMonitor);
+        }
 
         // create a container for all our widgets
         let widgetClass = manager.platform.getWidgetClass();
@@ -148,7 +157,9 @@ export class Switcher {
             this.actor.set_size(this._width, this._height);
             this.actor.set_position(this._x, this._y);
         }
-
+        if (this._settings.switch_per_monitor && this._settings.isolate_current_monitor) {
+            this.actor.set_clip(0, 0, this.actor.width, this.actor.height);
+        }
         this._modifierMask = manager.platform.getPrimaryModifier(mask);
 
         if (this._isAppSwitcher) {
@@ -213,16 +224,21 @@ export class Switcher {
             preview.connect('button-release-event', this._previewButtonReleaseEvent.bind(this));
         }
 
-        // hide windows and showcd  Coverflow actors
+        // Hide real windows while their Coverflow clone actors are displayed.
         // Only hide windows on the current workspace. Hiding (and later
         // re-showing) windows from other workspaces makes them briefly render
         // on the current workspace as non-interactive ghosts on GNOME 48+.
+        // In isolation mode, off-monitor actors remain visible and untouched.
         if (this._parent === null) {
             let currentWorkspace = this._manager.workspace_manager.get_active_workspace();
             for (let child of global.window_group.get_children()) {
                 if (child !== global.window_group.get_first_child()
                     && typeof child.get_meta_window === "function"
-                    && child.get_meta_window().get_workspace() === currentWorkspace) {
+                    && child.get_meta_window().get_workspace() === currentWorkspace
+                    && (!(this._settings.switch_per_monitor
+                        && this._settings.isolate_current_monitor)
+                        || child.get_meta_window().get_monitor() === this._activeMonitor.index)) {
+                    this._hiddenWindowActors.push(child);
                     child.hide();
                 }
             }
@@ -958,13 +974,15 @@ export class Switcher {
     }
 
     _buttonReleaseEvent(_actor, event) {
-        if (this.gestureInProgress) return;
+        if (this.gestureInProgress || this._animatingClosed)
+            return Clutter.EVENT_PROPAGATE;
         if (event.get_button() === Clutter.BUTTON_PRIMARY) {
             let [x, y] = event.get_coords();
             if (x === this._lastButtonPressPositionX && y === this._lastButtonPressPositionY) {
                 this._activateWithoutSelection();
             }
         }
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _previewButtonPressEvent(preview, event) {
@@ -972,14 +990,20 @@ export class Switcher {
             if (this.gestureInProgress) {
                 preview._lastButtonPressPositionX = -1;
                 preview._lastButtonPressPositionY = -1;
-                return;
+                return Clutter.EVENT_PROPAGATE;
             }
             [preview._lastButtonPressPositionX, preview._lastButtonPressPositionY] = event.get_coords();
+            // Do not let the parent actor treat this as a background click.
+            this._lastButtonPressPositionX = -1;
+            this._lastButtonPressPositionY = -1;
+            return Clutter.EVENT_STOP;
         }
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _previewButtonReleaseEvent(preview, event) {
-        if (this.gestureInProgress) return;
+        if (this.gestureInProgress)
+            return Clutter.EVENT_PROPAGATE;
         if (event.get_button() === Clutter.BUTTON_PRIMARY) {
             for (let [i, p] of this._previews.entries()) {
                 let [x, y] = event.get_coords();
@@ -987,11 +1011,12 @@ export class Switcher {
                     if (preview === p) {
                         this._setCurrentIndex(i);
                         this._activateSelected(true);
-                        break;
+                        return Clutter.EVENT_STOP;
                     }
                 }
             }
         }
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _windowDestroyed(wm, actor) {
@@ -1055,6 +1080,11 @@ export class Switcher {
     }
 
     _activateWithoutSelection() {
+        // Preview clicks activate first, then the event can bubble to the
+        // switcher actor. Do not clear the pending window mid-close or a
+        // minimized selection never gets activated after the preview eases away.
+        if (this._destroyed || this._animatingClosed)
+            return;
         this._currentIndex = -1;
         if (this._parent !== null) {
             this._parent.animateClosed(CloseReason.NO_ACTIVATION);
@@ -1524,6 +1554,19 @@ export class Switcher {
 
     // Reverts the changes done with the method above.
     _disablePerspectiveCorrection() {
+        // Pop any matrices left on the stack if we disconnect mid-frame.
+        if (this._perspectiveMatrixPushed) {
+            for (let fb of this._perspectiveMatrixPushed.values()) {
+                try {
+                    fb.pop_matrix();
+                } catch {
+                    // Stack may already be cleared by the compositor.
+                }
+            }
+            this._perspectiveMatrixPushed.clear();
+            this._perspectiveMatrixPushed = null;
+        }
+
         if (this._stageBeforeUpdateID) {
             global.stage.disconnect(this._stageBeforeUpdateID);
             this._stageBeforeUpdateID = 0;

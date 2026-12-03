@@ -29,6 +29,8 @@ Due to the
 this source code was ported to standard JavaScript modules (ESM) by Álan
 Crístoffer to support GNOME 45 and after.
 
+No more compiled GSettings shipped for 45+ packages (EGO-P-006)
+
 ## Usage
 
 First, you must set up all your input methods from GNOME GUI:
@@ -69,6 +71,8 @@ handled by this extension.
 
 ![Touchpad Shortcuts](pref-tp.png)
 
+Note: I now use `<Super><shift>/` instead of `<Super>.` since GNOME now use `Super>.` as the shortcut to activate emoji input mode.
+
 Please note that you don't need to set all shortcut bindings.
 
 ### Operation Preference (example screenshot)
@@ -102,12 +106,13 @@ Even unusual key combos of Modifierkeys can be used as shortcuts.
 - `<Super>Caps_Lock`
 ...
 
-If some other program already binds a key combination for shortcut, that key
-combination can't be registered.  (Using `Alt_R` key as the 2nd key part for
-these combos of Modifierkeys is not a good idea due to many complications.)
+If some other program already binds a key combination for the shortcut, that
+key combination can't be registered.  (Using `Alt_R` key as the 2nd key part
+for these combos of Modifierkeys is not a good idea due to many complications.)
 
-For example, I ended up keeping original input method switching with
-`<Super>space` by using:
+For example, `<Super>space` and `<Shift><Super>space` combinations are used as
+the shortcut for the input method switching.  The `<Super>.` combination is
+used as the shortcut to activate emoji input mode.
 
 Some keyboards doesn't support odd key combinations of Modification keys at the
 hardware keyboard level.  In such case, avoid using such combinations.
@@ -142,7 +147,7 @@ The latest development version is available at:
     * branch `backport`: support for GNOME 40 - 42 (version 20)
 GNOME site:
 * [GNOME extension download](https://extensions.gnome.org/extension/6066/shortcuts-to-activate-input-methods/)
-* [GNOME extension upload](https://extensions.gnome.org/upload)
+* [GNOME extension upload](https://extensions.gnome.org/upload) -- This describes how to use Shexli static analyzer, too.
 
 You can install this extension for testing locally by:
 
